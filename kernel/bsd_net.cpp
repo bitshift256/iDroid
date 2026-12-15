@@ -1955,20 +1955,31 @@ Sys necp_action(const uint64_t* a) {
   state.sync(fd);
   return result;
 }
-// Minimal RFC 1035 IPv4 A-record fallback for an unreachable Android resolver socket
-// or a plain Linux host without that socket and without static glibc NSS.
-void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t cap, size_t* len) {
+// Minimal RFC 1035 A/AAAA fallback for an unreachable Android resolver socket or a
+// plain Linux host without that socket and without static glibc NSS.
+// qtype is 1 for A records (4 address bytes) or 28 for AAAA records (16).
+void resolve_linux_dns(const char* name, size_t name_len, uint16_t qtype, size_t address_len,
+                       uint8_t* out, size_t cap, size_t* len) {
   // A fully qualified name can have a final dot after its 253 characters.
   if (name_len && name[name_len - 1] == '.') --name_len;
-  if (cap < 4 || name_len == 0 || name_len > 253) return;
+  if (cap < address_len || name_len == 0 || name_len > 253) return;
   char host[256];
   memcpy(host, name, name_len);
   host[name_len] = 0;
-  in_addr literal{};
-  if (inet_pton(AF_INET, host, &literal) == 1) {
-    memcpy(out, &literal, 4);
-    *len = 4;
-    return;
+  if (qtype == 1) {
+    in_addr literal{};
+    if (inet_pton(AF_INET, host, &literal) == 1) {
+      memcpy(out, &literal, 4);
+      *len = 4;
+      return;
+    }
+  } else {
+    in6_addr literal{};
+    if (inet_pton(AF_INET6, host, &literal) == 1) {
+      memcpy(out, &literal, 16);
+      *len = 16;
+      return;
+    }
   }
 
   struct Nameserver {
@@ -2057,7 +2068,8 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     p = dot + 1;
   }
   pkt[qlen++] = 0;
-  pkt[qlen++] = 0; pkt[qlen++] = 1;  // QTYPE = A
+  pkt[qlen++] = 0; pkt[qlen++] = static_cast<uint8_t>(qtype >> 8);
+  pkt[qlen++] = static_cast<uint8_t>(qtype);  // QTYPE = A or AAAA
   pkt[qlen++] = 0; pkt[qlen++] = 1;  // QCLASS = IN
 
   auto skip_name = [](const uint8_t* buf, size_t blen, size_t off) -> size_t {
@@ -2114,7 +2126,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     uint16_t an = static_cast<uint16_t>((resp[6] << 8) | resp[7]);
     if (qd != 1 || !question_matches(resp, rlen)) continue;
     size_t off = qlen;
-    for (uint16_t i = 0; i < an && off < rlen && *len + 4 <= cap; ++i) {
+    for (uint16_t i = 0; i < an && off < rlen && *len + address_len <= cap; ++i) {
       off = skip_name(resp, rlen, off);
       if (off + 10 > rlen) break;
       uint16_t rtype = static_cast<uint16_t>((resp[off] << 8) | resp[off + 1]);
@@ -2122,13 +2134,76 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
       uint16_t rdlen = static_cast<uint16_t>((resp[off + 8] << 8) | resp[off + 9]);
       off += 10;
       if (off + rdlen > rlen) break;
-      if (rtype == 1 && rclass == 1 && rdlen == 4) {
-        memcpy(out + *len, resp + off, 4);
-        *len += 4;
+      if (rtype == qtype && rclass == 1 && rdlen == address_len) {
+        memcpy(out + *len, resp + off, address_len);
+        *len += address_len;
       }
       off += rdlen;
     }
   }
+}
+
+// Android's resolver socket (/dev/socket/dnsproxyd, DnsProxyListener): one command per
+// connection, then "222" once the answer is complete, then for each address its presence
+// (big-endian, 0 ends the list) and a record: five big-endian fields (flags, family,
+// socktype, protocol and the sockaddr's length), the native sockaddr, and the canonical
+// name's length (0: none was asked for). family is Android's AF_INET (2) for A records or
+// AF_INET6 (10) for AAAA; the sockaddr is 16 or 28 bytes. 1 when the socket answered (or
+// had nothing to answer), 0 when it is not there (plain Linux: /etc/resolv.conf), -1 when
+// it could not be opened.
+int resolve_android_dns(const char* name, size_t name_len, int family, size_t sockaddr_len,
+                        size_t address_len, uint8_t* out, size_t cap, size_t* len) {
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return -1;
+  timeval tv{5, 0};
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  sockaddr_un server{AF_UNIX, "/dev/socket/dnsproxyd"};
+  char query[320];
+  int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 %d 1 6 0", int(name_len), name, family) + 1;
+  char status[4];
+  bool connected = connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0;
+  if (connected && send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
+      !memcmp(status, "222", 4)) {
+    uint8_t stored[sizeof(sockaddr_in6)]{};
+    while (*len + address_len <= cap) {
+      uint32_t present, header[5], canon_len;
+      if (recv(fd, &present, sizeof present, MSG_WAITALL) != sizeof present || !present) break;
+      if (recv(fd, header, sizeof header, MSG_WAITALL) != sizeof header) break;
+      if (recv(fd, stored, sockaddr_len, MSG_WAITALL) != static_cast<ssize_t>(sockaddr_len)) break;
+      if (recv(fd, &canon_len, sizeof canon_len, MSG_WAITALL) != sizeof canon_len) break;
+      auto* sa = reinterpret_cast<sockaddr*>(stored);
+      if (ntohl(header[4]) != sockaddr_len || canon_len || sa->sa_family != family) break;
+      const uint8_t* bytes = family == AF_INET
+                                 ? reinterpret_cast<uint8_t*>(&reinterpret_cast<sockaddr_in*>(sa)->sin_addr)
+                                 : reinterpret_cast<uint8_t*>(&reinterpret_cast<sockaddr_in6*>(sa)->sin6_addr);
+      memcpy(out + *len, bytes, address_len);
+      *len += address_len;
+    }
+  }
+  close(fd);
+  return connected;
+}
+
+// net.idroid.resolve4 / net.idroid.resolve6: a name into the guest's A or AAAA addresses.
+Sys resolve_family(const uint64_t* a, int family, size_t sockaddr_len, uint16_t qtype,
+                   size_t address_len) {
+  if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
+  if (!vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], sizeof(size_t)))
+    return Sys::fail(d::EFAULT_);
+  const char* name = gp<char>(a[4]);
+  for (size_t i = 0; i < a[5]; ++i)
+    if (static_cast<unsigned char>(name[i]) <= ' ' || name[i] == '"' || name[i] == '\\')
+      return Sys::fail(d::EINVAL_);
+  auto* len = gp<size_t>(a[3]);
+  size_t cap = *len;
+  *len = 0;
+  if (!cap) return Sys::ok();
+  if (!vm::range_in_guest(a[2], cap)) return Sys::fail(d::EFAULT_);
+  int android = resolve_android_dns(name, a[5], family, sockaddr_len, address_len, gp<uint8_t>(a[2]), cap, len);
+  if (android < 0) return Sys::fail(d::err(errno));
+  if (!android) resolve_linux_dns(name, a[5], qtype, address_len, gp<uint8_t>(a[2]), cap, len);
+  return Sys::ok();
 }
 }  // namespace
 
@@ -2334,59 +2409,16 @@ void net_lo_closed(int port) {
   if (port >= 0 && lo_name(static_cast<uint32_t>(port), &un, &len, dir) && lo_stale(un, len)) unlink(un.sun_path);
 }
 
-// The static NDK resolver cannot query this phone's DNS. Use Android's resolver
-// socket for AF_INET / SOCK_STREAM results, with the app's default network,
-// falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
-Sys resolve4(const uint64_t* a) {
-  if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
-  if (!vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], sizeof(size_t)))
-    return Sys::fail(d::EFAULT_);
-  const char* name = gp<char>(a[4]);
-  for (size_t i = 0; i < a[5]; ++i)
-    if (static_cast<unsigned char>(name[i]) <= ' ' || name[i] == '"' || name[i] == '\\')
-      return Sys::fail(d::EINVAL_);
-  auto* len = gp<size_t>(a[3]);
-  size_t cap = *len;
-  *len = 0;
-  if (!cap) return Sys::ok();
-  if (!vm::range_in_guest(a[2], cap)) return Sys::fail(d::EFAULT_);
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return Sys::fail(d::err(errno));
-  timeval tv{5, 0};
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-  sockaddr_un server{AF_UNIX, "/dev/socket/dnsproxyd"};
-  char query[320];
-  int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", int(a[5]), name) + 1;
-  char status[4];
-  bool used_android_dns = false;
-  if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0) {
-    used_android_dns = true;
-    if (send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
-        !memcmp(status, "222", 4)) {
-      // Presence, flags, family, type, protocol and address length are big-endian.
-      // The sockaddr itself is native. No canonical name was requested.
-      uint32_t present;
-      struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
-      static_assert(sizeof(Result) == 40);
-      while (*len + 4 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
-             recv(fd, &result, sizeof result, MSG_WAITALL) == sizeof result &&
-             ntohl(result.header[4]) == sizeof(sockaddr_in) &&
-             result.addr.sin_family == AF_INET && !result.canon_len) {
-        memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
-        *len += 4;
-      }
-    }
-  }
-  close(fd);
-  // Only an unreachable resolver socket falls back: a connected dnsproxyd that
-  // answers nothing (a negative answer, or strict Private DNS refusing plain
-  // queries) is Android's answer to respect, not a cue to retry over UDP.
-  if (!used_android_dns) {
-    resolve4_linux_dns(name, a[5], gp<uint8_t>(a[2]), cap, len);
-  }
-  return Sys::ok();
-}
+// The static NDK resolver cannot query this phone's DNS. Android's resolver socket answers
+// A and AAAA lookups with the app's default network, falling back to the app's published DNS
+// servers / /etc/resolv.conf UDP queries on hosts without that socket.
+//
+// net.idroid.resolve6 asks dnsproxyd for AF_INET6 (Android's family 10, as A's is 2) so an
+// AAAA answer exists at all: with only resolve4, idroid-dns had no IPv6 record to give and
+// every AAAA query was answered empty (upstream issue #210). The kernel itself still has no
+// IPv6 address or route for en0; this is the resolver's answer only.
+Sys resolve4(const uint64_t* a) { return resolve_family(a, AF_INET, sizeof(sockaddr_in), 1, 4); }
+Sys resolve6(const uint64_t* a) { return resolve_family(a, AF_INET6, sizeof(sockaddr_in6), 28, 16); }
 
 bool net_call(int n, const uint64_t* a, Sys* out) {
   int fd = a[0];

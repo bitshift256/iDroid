@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // iOS's name lookups through Android's resolver, which uses the active network's DNS
-// settings, including Private DNS (net.idroid.resolve4). Two ways in:
+// settings, including Private DNS (net.idroid.resolve4, net.idroid.resolve6). Two ways in:
 // - DNS-SD getaddrinfo requests from Network.framework, on com.apple.dnssd.service;
 // - DNS queries from mDNSResponder, which answers libc's getaddrinfo (CFHost, C and C++
 //   HTTP clients; issue #210). It asks the servers of iOS's DNS configuration, which configd
 //   makes from the network services in its store: this daemon publishes en0's (its address
 //   and router as the kernel reports them, as IPConfiguration would after DHCP) with this
-//   daemon's own server at 127.0.0.1:53 as its DNS server.
+//   daemon's own server at 127.0.0.1:53 as its DNS server. The DNS service is published even
+//   when en0 has no IPv4 lease: otherwise the guest had no resolver while this daemon, and
+//   the XPC path, still worked.
 #include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
 #include <dispatch/dispatch.h>
@@ -48,13 +50,13 @@ int main(void) {
   dispatch_main();
 }
 
-static void add_record(xpc_object_t results, const char* name, int type, const void* addr) {
+static void add_record(xpc_object_t results, const char* name, int type, const void* data, size_t size) {
   xpc_object_t rr = xpc_dictionary_create(NULL, NULL, 0);
   xpc_dictionary_set_uint64(rr, "flags", 2);
   xpc_dictionary_set_uint64(rr, "rclass", 1);
   xpc_dictionary_set_uint64(rr, "interface_index", 0);
-  xpc_dictionary_set_int64(rr, "error", addr ? 0 : -65554);
-  xpc_dictionary_set_data(rr, "rdata", addr ? addr : "", addr ? 4 : 0);
+  xpc_dictionary_set_int64(rr, "error", data ? 0 : -65554);
+  xpc_dictionary_set_data(rr, "rdata", data ? data : "", data ? size : 0);
   xpc_dictionary_set_uint64(rr, "rtype", type);
   xpc_dictionary_set_string(rr, "rname", name);
   xpc_dictionary_set_uint64(rr, "rprotocol", 1);
@@ -98,11 +100,19 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
     size_t len = sizeof addresses;
     if (sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len) || len < 4)
       len = 0;
+    // AAAA comes from the kernel's AF_INET6 lookup (net.idroid.resolve6): before it, the
+    // empty record below was this path's only AAAA, so Network.framework never saw an IPv6
+    // address for a name that has one (upstream issue #210).
+    uint8_t addresses6[16 * 4] = {0};
+    size_t len6 = sizeof addresses6;
+    if (sysctlbyname("net.idroid.resolve6", addresses6, &len6, (void*)q.host, q.host_len) || len6 < 16)
+      len6 = 0;
     xpc_object_t results = xpc_array_create(NULL, 0);
-    if (q.want_svcb) add_record(results, q.name, 65, NULL);
-    add_record(results, q.name, 28, NULL);
-    if (!len) add_record(results, q.name, 1, NULL);
-    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i]);
+    if (q.want_svcb) add_record(results, q.name, 65, NULL, 0);
+    for (size_t i = 0; i < len6 / 16; ++i) add_record(results, q.name, 28, &addresses6[i * 16], 16);
+    if (!len6) add_record(results, q.name, 28, NULL, 0);
+    if (!len) add_record(results, q.name, 1, NULL, 0);
+    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i], 4);
     xpc_object_t event = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_uint64(event, "id", q.req_id);
     xpc_dictionary_set_value(event, "results", results);
@@ -113,10 +123,22 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
   });
 }
 
-// DNS queries (RFC 1035) on 127.0.0.1:53, for mDNSResponder: an A question is answered from
-// Android's resolver, any other with no records (IPv4 only, as Network.framework's answers).
-// The kernel keeps the port to iDroid (a local socket in the app's own directory).
+// DNS queries (RFC 1035) on 127.0.0.1:53, for mDNSResponder: an A or AAAA question is
+// answered from Android's resolver, any other with no records. The kernel keeps the port to
+// iDroid (a local socket in the app's own directory).
 enum { kDnsHeader = 12, kDnsMax = 512, kDnsTtl = 60 };
+
+// One answer record naming the question's name (a pointer to offset 12), class IN, a minute.
+// 0 where the answer buffer has no room left.
+static size_t add_answer(uint8_t* out, size_t len, uint16_t type, const uint8_t* data, size_t size) {
+  const uint8_t rr[10] = {0xc0, kDnsHeader, (uint8_t)(type >> 8), (uint8_t)type, 0, 1, 0, 0, 0, kDnsTtl};
+  const uint8_t rdlen[2] = {(uint8_t)(size >> 8), (uint8_t)size};
+  if (len + sizeof rr + sizeof rdlen + size > kDnsMax) return 0;
+  memcpy(out + len, rr, sizeof rr);
+  memcpy(out + len + sizeof rr, rdlen, sizeof rdlen);
+  memcpy(out + len + sizeof rr + sizeof rdlen, data, size);
+  return len + sizeof rr + sizeof rdlen + size;
+}
 
 struct Query {
   int fd;
@@ -165,17 +187,30 @@ static void reply(struct Query* q) {
   size_t len = rcode ? kDnsHeader : (size_t)qend;
   uint16_t type = rcode ? 0 : (uint16_t)(p[at + 1] << 8 | p[at + 2]);
   uint16_t qclass = rcode ? 0 : (uint16_t)(p[at + 3] << 8 | p[at + 4]);
-  if (!rcode && type == 1 && qclass == 1 && name_len) {
-    uint32_t addresses[16];
-    size_t size = sizeof addresses;
+  if (!rcode && qclass == 1 && name_len && (type == 1 || type == 28)) {
     name[name_len] = 0;
-    if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) size = 0;
-    for (size_t i = 0; i < size / 4 && len + 16 <= sizeof out; ++i, ++count) {
-      // The name is the question's (a pointer to offset 12), class IN, a minute.
-      const uint8_t rr[12] = {0xc0, kDnsHeader, 0, 1, 0, 1, 0, 0, 0, kDnsTtl, 0, 4};
-      memcpy(out + len, rr, sizeof rr);
-      memcpy(out + len + sizeof rr, &addresses[i], 4);
-      len += 16;
+    if (type == 1) {
+      uint32_t addresses[16];
+      size_t size = sizeof addresses;
+      if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) size = 0;
+      for (size_t i = 0; i < size / 4; ++i) {
+        size_t next = add_answer(out, len, 1, (const uint8_t*)&addresses[i], 4);
+        if (!next) break;
+        len = next;
+        ++count;
+      }
+    } else {
+      // AAAA from the kernel's AF_INET6 lookup. A name with no AAAA gets an empty answer
+      // (NOERROR, no records), not an error.
+      uint8_t addresses[16 * 16];
+      size_t size = sizeof addresses;
+      if (sysctlbyname("net.idroid.resolve6", addresses, &size, name, name_len)) size = 0;
+      for (size_t i = 0; i < size / 16; ++i) {
+        size_t next = add_answer(out, len, 28, &addresses[i * 16], 16);
+        if (!next) break;
+        len = next;
+        ++count;
+      }
     }
   }
   out[7] = (uint8_t)count;
@@ -227,7 +262,8 @@ static int serve_queries(void) {
 
 // en0's service in configd's store: State:/Network/Service/<id>/IPv4 and DNS. IPMonitor
 // makes a service with an address and router primary. A direct link gets a supplemental
-// resolver instead. Looked at again every few seconds, as nothing
+// resolver instead, and so does a link with no IPv4 lease, whose DNS key stays published
+// (only IPv4 is withdrawn). Looked at again every few seconds, as nothing
 // tells this daemon when Android's network changes; published again when it has, or when the
 // store has lost it (configd started again).
 //
@@ -327,50 +363,78 @@ static CFDictionaryRef dictionary(const void** keys, const void** values, CFInde
                             &kCFTypeDictionaryValueCallBacks);
 }
 
-// Sets en0's service (lease) or takes it away (NULL); 1 where the store took the change.
+// Sets en0's service: its IPv4 lease when there is one, and always the bridge's DNS server.
+//
+// DNS is not tied to the lease any more (upstream issue #210): with no IPv4 lease the old
+// code took the DNS key away too, so the guest had no resolver at all while the bridge (and
+// Network.framework's XPC lookups) still worked, and libc's getaddrinfo resolved nothing.
+// The key now stays at 127.0.0.1 whenever the server is up; only IPv4 is withdrawn. With no
+// lease there is no service for IPMonitor to elect as primary, so the resolver matches the
+// root domain as a supplemental one, as on a direct link. Whether configd accepts a DNS key
+// whose service has no IPv4 address is not assumed: a refusal is reported with the store's
+// error, and the next look tries again.
 static int publish(SCDynamicStoreRef store, const struct Lease* lease) {
   CFStringRef ipv4_key = CFSTR(SERVICE_KEY "IPv4"), dns_key = CFSTR(SERVICE_KEY "DNS");
+  CFArrayRef servers = one_address((struct in_addr){htonl(INADDR_LOOPBACK)});
+  CFArrayRef domains = NULL;
+  const void* dns_keys[] = {CFSTR("ServerAddresses"), CFSTR("SupplementalMatchDomains")};
+  CFDictionaryRef dns;
+  if (lease && lease->router.s_addr) {
+    // A service with a router: IPMonitor makes it primary and its DNS is the system's.
+    const void* values[] = {servers};
+    dns = dictionary(dns_keys, values, 1);
+  } else {
+    // Direct links have no router for IPMonitor to elect as primary.
+    const void* root = CFSTR("");
+    domains = CFArrayCreate(NULL, &root, 1, &kCFTypeArrayCallBacks);
+    const void* values[] = {servers, domains};
+    dns = dictionary(dns_keys, values, 2);
+  }
   Boolean done;
   if (!lease) {
-    const void* keys[] = {ipv4_key, dns_key};
-    CFArrayRef gone = CFArrayCreate(NULL, keys, 2, &kCFTypeArrayCallBacks);
-    done = store_set(store, NULL, gone, NULL);
+    const void* set_keys[] = {dns_key};
+    const void* set_values[] = {dns};
+    CFDictionaryRef set = dictionary(set_keys, set_values, 1);
+    const void* gone_keys[] = {ipv4_key};
+    CFArrayRef gone = CFArrayCreate(NULL, gone_keys, 1, &kCFTypeArrayCallBacks);
+    done = store_set(store, set, gone, NULL);
     CFRelease(gone);
+    CFRelease(set);
+    if (!done)
+      fprintf(stderr, "idroid-dns: the store did not take DNS while en0 has no service IPv4: %s\n",
+              sc_error_string(sc_error()));
+    else
+      fprintf(stderr, "idroid-dns: DNS published without a service IPv4\n");
   } else {
     CFArrayRef addresses = one_address(lease->addr), masks = one_address(lease->mask),
-               router = one_address(lease->router), servers = one_address((struct in_addr){htonl(INADDR_LOOPBACK)});
+               router = one_address(lease->router);
     const void* ipv4_keys[] = {CFSTR("Addresses"), CFSTR("SubnetMasks"), CFSTR("InterfaceName"), CFSTR("Router")};
     const void* ipv4_values[] = {addresses, masks, CFSTR("en0"), CFArrayGetValueAtIndex(router, 0)};
-    // Direct links have no router for IPMonitor to elect as primary. Ask
-    // configd for a supplemental resolver matching the root domain instead.
-    const void* root = CFSTR("");
-    CFArrayRef domains = CFArrayCreate(NULL, &root, 1, &kCFTypeArrayCallBacks);
-    const void* dns_keys[] = {CFSTR("ServerAddresses"), CFSTR("SupplementalMatchDomains")};
-    const void* dns_values[] = {servers, domains};
     CFDictionaryRef ipv4 = dictionary(ipv4_keys, ipv4_values, lease->router.s_addr ? 4 : 3);
-    CFDictionaryRef dns = dictionary(dns_keys, dns_values, lease->router.s_addr ? 1 : 2);
-    CFRelease(domains);
     const void* keys[] = {ipv4_key, dns_key};
     const void* values[] = {ipv4, dns};
     CFDictionaryRef both = dictionary(keys, values, 2);
     done = store_set(store, both, NULL, NULL);
     CFRelease(both);
-    CFRelease(dns);
     CFRelease(ipv4);
-    CFRelease(servers);
     CFRelease(router);
     CFRelease(masks);
     CFRelease(addresses);
+    if (!done) fprintf(stderr, "idroid-dns: cannot publish en0's service: %s\n", sc_error_string(sc_error()));
   }
-  if (!done) fprintf(stderr, "idroid-dns: cannot publish en0's service: %s\n", sc_error_string(sc_error()));
+  CFRelease(dns);
+  if (domains) CFRelease(domains);
+  CFRelease(servers);
   return done;
 }
 
-// Whether the store still has en0's service (it has none after configd starts again).
-static int still_published(SCDynamicStoreRef store) {
+// Whether the store still has the keys this daemon publishes: its DNS key always, and the
+// IPv4 key when there is a lease. Without one, IPv4 is gone on purpose while DNS stays.
+static int still_published(SCDynamicStoreRef store, int leased) {
   CFPropertyListRef dns = store_copy(store, CFSTR(SERVICE_KEY "DNS"));
   if (!dns) return 0;
   CFRelease(dns);
+  if (!leased) return 1;
   CFPropertyListRef ipv4 = store_copy(store, CFSTR(SERVICE_KEY "IPv4"));
   if (!ipv4) return 0;
   CFRelease(ipv4);
@@ -384,7 +448,7 @@ static void publish_service(void) {
   // and the next look opens another and publishes again.
   __block SCDynamicStoreRef store = NULL;
   __block struct Lease last;
-  __block int have = -1;  // what the store has: -1 unknown, 0 nothing, 1 the lease in last
+  __block int have = -1;  // what the store has: -1 unknown, 0 only DNS (no lease), 1 the lease in last
   dispatch_source_set_event_handler(timer, ^{
     if (!store && !(store = store_create(NULL, CFSTR("dev.idroid.dns"), NULL, NULL))) {
       fprintf(stderr, "idroid-dns: no configd store: %s\n", sc_error_string(sc_error()));
@@ -393,7 +457,9 @@ static void publish_service(void) {
     struct Lease now;
     int up = read_lease(&now);
     if (up < 0) return;
-    if (up == have && (!up || (!memcmp(&now, &last, sizeof now) && still_published(store)))) return;
+    // Without a lease only the DNS key matters: the bridge stays published while en0's
+    // address changes from none to one (and back) and DNS keeps working throughout.
+    if (up == have && still_published(store, up) && (!up || !memcmp(&now, &last, sizeof now))) return;
     // Remembered only once the store has it, so a refused change is made again next time.
     if (!publish(store, up ? &now : NULL)) {
       CFRelease(store);
