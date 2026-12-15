@@ -549,6 +549,12 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       int oid = kResolve4Oid;
       return reply_oid(&oid, sizeof oid);
     }
+    // net.idroid.resolve6 is the same: without this branch name2oid made it a settable dynamic
+    // variable, so a read answered the guest's own heap instead of an AAAA address.
+    if (nl == sizeof(kResolve6Name) - 1 && !memcmp(nm, kResolve6Name, nl)) {
+      int oid = kResolve6Oid;
+      return reply_oid(&oid, sizeof oid);
+    }
     if (nl == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, nl))
       return reply_oid(&kMotionOid, sizeof kMotionOid);
     if (nl == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nl)) {
