@@ -645,6 +645,16 @@ final class Gpu {
                 new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod) > 0;
     }
 
+    /**
+     * Whether this boot's GPU's host log says the device was lost (MainActivity.watchBoot): the
+     * guest keeps running on a lost device with its screen frozen. The log is this boot's
+     * (start deletes it), and the line comes past its start, so only the tail is read.
+     */
+    static boolean lostDevice(File home) {
+        File log = new File(home, "gpu-host.log");
+        return says(log, Math.max(0, log.length() - 65536), "(rt-device-lost)");
+    }
+
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */
     private static boolean says(File log, long from, String what) {
         try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
