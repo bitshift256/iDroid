@@ -94,16 +94,15 @@ int main(int argc, char** argv) {
   // Start with libc before any direct query can start the DNS daemon.
   struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *list = NULL;
   int err = getaddrinfo(name, NULL, &hints, &list);
-  if (err || !list) {
-    printf("getaddrinfo(%s): %s\nFAILED\n", name, gai_strerror(err));
-    return 1;
-  }
+  // A name may have AAAA records and none of A (ipv6.google.com): that is not a failure here,
+  // and the AAAA check below is the one that answers issue #210.
+  int okA = !err && list;
+  if (!okA) printf("getaddrinfo(%s, AF_INET): %s\n", name, gai_strerror(err));
   char ip[INET6_ADDRSTRLEN];
   struct sockaddr_in* addr = (struct sockaddr_in*)list->ai_addr;
   int ok = list->ai_family == AF_INET && addr && addr->sin_addr.s_addr &&
            inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof ip);
-  if (ok) printf("getaddrinfo(%s): %s\n", name, ip);
-  freeaddrinfo(list);
+  if (ok) printf("getaddrinfo(%s, AF_INET): %s\n", name, ip);
   // libc's AAAA as well. Reported, not required: the network may give none, but a name the
   // bridge has an AAAA for must not fail here (that was the issue #210 symptom).
   list = NULL;
@@ -114,7 +113,11 @@ int main(int argc, char** argv) {
     printf("getaddrinfo(%s, AF_INET6): %s\n", name, ip);
   else
     printf("getaddrinfo(%s, AF_INET6): %s\n", name, err ? gai_strerror(err) : "no address");
-  if (list) freeaddrinfo(list);
+  if (list) {
+    freeaddrinfo(list);
+    list = NULL;
+  }
+  if (!okA) return 1;
 
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   int a = fd >= 0 ? exchange(fd, name, 1, 0) : -1;
