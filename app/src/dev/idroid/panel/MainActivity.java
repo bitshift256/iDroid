@@ -871,6 +871,7 @@ public final class MainActivity extends Activity {
         // but do not hold this activity and its panel for the full five minutes.
         final java.lang.ref.WeakReference<MainActivity> owner = self;
         bootWatch = new Thread(() -> {
+            long[] gpuLogOffset = {0};  // gpu-host.log checked up to here: a poll with no new bytes reads nothing
             for (int i = 0; i < 150; i++) {
                 android.os.SystemClock.sleep(2000);
                 if (boot != Kernel.generation()) return;
@@ -880,7 +881,7 @@ public final class MainActivity extends Activity {
                 // Only a fresh boot brings a device back (a lost one cannot be adopted again).
                 // A boot without the GPU host ran none of its work, and its log is the last one's.
                 BootStats stats = Kernel.stats;
-                if (!ended && stats != null && stats.gpu && Gpu.lostDevice(Kernel.home(app))) {
+                if (!ended && stats != null && stats.gpu && Gpu.lostDevice(Kernel.home(app), gpuLogOffset)) {
                     Kernel.report(boot, () -> {
                         MainActivity a = owner.get();
                         if (a != null) a.panel.showFailure(
